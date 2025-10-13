@@ -1,4 +1,11 @@
-# jgrep
+# jgrep & jawk
+
+Two tools for processing JSON Lines (JSONL) files:
+
+- **jgrep**: Filter JSON lines using JSONPath expressions and logical operators
+- **jawk**: Process and transform JSON lines using JSONPath and Python built-in functions
+
+## jgrep
 
 Filter JSON Lines (JSONL) using JSONPath-like expressions and logical operators.
 
@@ -13,10 +20,11 @@ This prints all lines where the `result` field is not equal to the `result1` fie
 ## Install / Run
 
 - Directly from repo:
-  - Make sure the script is executable: `chmod +x jgrep`
-  - Use it: `cat file.jsonl | ./jgrep '<expr>'`
+  - Make sure the scripts are executable: `chmod +x jgrep jawk`
+  - Use jgrep: `cat file.jsonl | ./jgrep '<expr>'`
+  - Use jawk: `cat file.jsonl | ./jawk '<code>'`
 
-## Expression Syntax
+## jgrep Expression Syntax
 
 - JSONPath references: `$.a`, `$.a.b`, `$[0]`, `$['key']`, `$.items[0]['name']`
 - Operators: `==`, `!=`, `>`, `>=`, `<`, `<=`, `in`, `not in`
@@ -66,3 +74,118 @@ optional arguments:
 
 - Supports a practical subset of JSONPath (dot access, integer indices, quoted keys).
 - No wildcards, filters inside JSONPath, or advanced functions.
+
+---
+
+## jawk
+
+Process and transform JSON lines using JSONPath to extract fields and Python built-in functions for processing.
+
+Example:
+
+```bash
+cat data.jsonl | ./jawk 'print($.question)'
+```
+
+This extracts and prints the `question` field from each JSON line.
+
+### Features
+
+- **JSONPath extraction**: Use `$.field` syntax to access JSON fields
+- **Python built-in functions**: Access safe built-in functions like `print`, `len`, `sum`, `sorted`, `max`, `min`, etc.
+- **Arithmetic operations**: Perform calculations on extracted values
+- **String methods**: Use string methods like `.upper()`, `.lower()`, `.split()`, etc.
+- **Line-by-line processing**: Each line is processed independently
+
+### Options
+
+```
+usage: jawk [-h] [--strict-json] expr
+
+Process JSON lines using JSONPath and Python built-in functions.
+
+positional arguments:
+  expr             Python code to execute for each line, e.g. 'print($.question)'
+
+optional arguments:
+  --strict-json    If set, invalid JSON lines cause an error (default: skip)
+```
+
+### Examples
+
+- **Print a single field**:
+  ```bash
+  cat data.jsonl | ./jawk 'print($.question)'
+  ```
+
+- **Print multiple fields**:
+  ```bash
+  cat data.jsonl | ./jawk 'print($.question, $.answer)'
+  ```
+
+- **Format output**:
+  ```bash
+  cat data.jsonl | ./jawk 'print("Q:", $.question, "| A:", $.answer)'
+  ```
+
+- **Numeric calculations**:
+  ```bash
+  cat data.jsonl | ./jawk 'print($.score * 1.5)'
+  ```
+
+- **String operations**:
+  ```bash
+  cat data.jsonl | ./jawk 'print($.name.upper())'
+  ```
+
+- **Array/List operations**:
+  ```bash
+  # Print length of an array field
+  cat data.jsonl | ./jawk 'print(len($.items))'
+
+  # Sort and print an array field
+  cat data.jsonl | ./jawk 'print(sorted($.tags))'
+
+  # Print max value from a list
+  cat data.jsonl | ./jawk 'print(max($.scores))'
+  ```
+
+- **Conditional logic**:
+  ```bash
+  cat data.jsonl | ./jawk 'print($.name) if $.score > 80 else None'
+  ```
+
+- **Multiple statements** (on separate lines):
+  ```bash
+  cat data.jsonl | ./jawk 'x = $.value * 2; print(x)'
+  ```
+
+### Available Built-in Functions
+
+Safe Python built-in functions available in jawk:
+
+- **Type conversions**: `int`, `float`, `str`, `bool`, `list`, `dict`, `tuple`, `set`
+- **Math**: `abs`, `divmod`, `max`, `min`, `pow`, `round`, `sum`
+- **Iteration**: `all`, `any`, `enumerate`, `filter`, `map`, `range`, `reversed`, `sorted`, `zip`
+- **Strings**: `chr`, `format`, `ord`, `repr`
+- **Other**: `len`, `print`, `type`, `isinstance`, `bin`, `hex`, `oct`
+
+### Combining jgrep and jawk
+
+Filter with jgrep and process with jawk:
+
+```bash
+# Filter lines where score > 80, then print names in uppercase
+cat data.jsonl | ./jgrep '$.score > 80' | ./jawk 'print($.name.upper())'
+```
+
+### Limitations
+
+- Line-by-line processing: Each JSON object is processed independently
+- No cross-line operations: Cannot aggregate across multiple lines directly
+- Safe execution only: Only whitelisted built-in functions are available
+- For sorting all lines by a field, combine with Unix `sort`:
+  ```bash
+  cat data.jsonl | ./jawk 'print($.score, $.name)' | sort -n
+  ```
+

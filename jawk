@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+import argparse
+import ast
+import json
+import sys
+from typing import Any, List, Tuple
+
+
+class SafeEvalError(Exception):
+    pass
+
+
+def _unescape_string(s: str) -> str:
+    # Interpret common escapes like \" \\ \n \t
+    return bytes(s, 'utf-8').decode('unicode_escape')
+
+
+def _parse_json_path(path: str) -> List[Tuple[str, Any]]:
+    # Very small JSONPath subset parser: $.a.b[0]["x"]["y"]
+    if not path or path[0] != '$':
+        raise ValueError(f"JSONPath must start with '$': {path}")
+    i = 1
+    n = len(path)
+    tokens: List[Tuple[str, Any]] = []
+
+    def read_identifier(j: int) -> Tuple[str, int]:
+        start = j
+        if j < n and (path[j].isalpha() or path[j] == '_' or path[j] == '$'):
+            j += 1
+            while j < n and (path[j].isalnum() or path[j] == '_' or path[j] == '$'):
+                j += 1
+            return path[start:j], j
+        raise ValueError(f"Invalid identifier at position {j} in {path}")
+
+    while i < n:
+        c = path[i]
+        if c == '.':
+            i += 1
+            name, i = read_identifier(i)
+            tokens.append(('field', name))
+        elif c == '[':
+            i += 1
+            if i >= n:
+                raise ValueError(f"Unclosed '[' in {path}")
+            if path[i] in ('"', "'"):
+                quote = path[i]
+                i += 1
+                start = i
+                sb = []
+                escaped = False
+                while i < n:
+                    ch = path[i]
+                    if escaped:
+                        sb.append(ch)
+                        escaped = False
+                    elif ch == '\\':
+                        escaped = True
+                    elif ch == quote:
+                        break
+                    else:
+                        sb.append(ch)
+                    i += 1
+                if i >= n or path[i] != quote:
+                    raise ValueError(f"Unclosed string in brackets for {path}")
+                raw = ''.join(sb)
+                i += 1
+                if i >= n or path[i] != ']':
+                    raise ValueError(f"Unclosed ']' after string key in {path}")
+                i += 1
+                tokens.append(('field', _unescape_string(raw)))
+            else:
+                # number index (possibly negative)
+                start = i
+                if path[i] == '-':
+                    i += 1
+                if i >= n or not path[i].isdigit():
+                    raise ValueError(f"Expected integer index at position {start} in {path}")
+                while i < n and path[i].isdigit():
+                    i += 1
+                if i >= n or path[i] != ']':
+                    raise ValueError(f"Unclosed ']' after index in {path}")
+                idx = int(path[start:i])
+                i += 1
+                tokens.append(('index', idx))
+        else:
+            raise ValueError(f"Unexpected character '{c}' in JSONPath: {path}")
+    return tokens
+
+
+_MISSING = object()
+
+
+def _get(ctx: Any, path: str) -> Any:
+    cur = ctx
+    try:
+        tokens = _parse_json_path(path)
+    except Exception:
+        return _MISSING
+    for kind, val in tokens:
+        if kind == 'field':
+            if isinstance(cur, dict) and val in cur:
+                cur = cur.get(val, _MISSING)
+            else:
+                return _MISSING
+        elif kind == 'index':
+            if isinstance(cur, (list, tuple)):
+                try:
+                    cur = cur[val]
+                except Exception:
+                    return _MISSING
+            else:
+                return _MISSING
+        else:
+            return _MISSING
+    return cur
+
+
+def _normalize_keywords(expr: str) -> str:
+    # Replace barewords true/false/null with Python equivalents outside of strings
+    out = []
+    i = 0
+    n = len(expr)
+    in_str = False
+    quote = ''
+    esc = False
+    while i < n:
+        ch = expr[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == quote:
+                in_str = False
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = True
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        # Check for tokens
+        if expr.startswith('true', i) and (i+4 == n or not expr[i+4].isalnum() and expr[i+4] != '_') and (i == 0 or not expr[i-1].isalnum() and expr[i-1] != '_'):
+            out.append('True')
+            i += 4
+            continue
+        if expr.startswith('false', i) and (i+5 == n or not expr[i+5].isalnum() and expr[i+5] != '_') and (i == 0 or not expr[i-1].isalnum() and expr[i-1] != '_'):
+            out.append('False')
+            i += 5
+            continue
+        if expr.startswith('null', i) and (i+4 == n or not expr[i+4].isalnum() and expr[i+4] != '_') and (i == 0 or not expr[i-1].isalnum() and expr[i-1] != '_'):
+            out.append('None')
+            i += 4
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _transform_jsonpaths(expr: str) -> str:
+    # Replace JSONPath occurrences with _get(ctx, "<path>") outside strings
+    out = []
+    i = 0
+    n = len(expr)
+    in_str = False
+    quote = ''
+    esc = False
+    while i < n:
+        ch = expr[i]
+        if in_str:
+            out.append(ch)
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == quote:
+                in_str = False
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            in_str = True
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '$':
+            # Parse a JSONPath starting at i
+            start = i
+            j = i + 1
+            ok = True
+            while j < n:
+                c = expr[j]
+                if c == '.':
+                    j += 1
+                    if j >= n or not (expr[j].isalpha() or expr[j] == '_' or expr[j] == '$'):
+                        ok = False
+                        break
+                    while j < n and (expr[j].isalnum() or expr[j] == '_' or expr[j] == '$'):
+                        j += 1
+                elif c == '[':
+                    j += 1
+                    if j >= n:
+                        ok = False
+                        break
+                    if expr[j] in ('"', "'"):
+                        q = expr[j]
+                        j += 1
+                        esc2 = False
+                        while j < n:
+                            cj = expr[j]
+                            if esc2:
+                                esc2 = False
+                            elif cj == '\\':
+                                esc2 = True
+                            elif cj == q:
+                                break
+                            j += 1
+                        if j >= n or expr[j] != q:
+                            ok = False
+                            break
+                        j += 1
+                        if j >= n or expr[j] != ']':
+                            ok = False
+                            break
+                        j += 1
+                    else:
+                        # integer index with optional leading '-'
+                        if expr[j] == '-':
+                            j += 1
+                        if j >= n or not expr[j].isdigit():
+                            ok = False
+                            break
+                        while j < n and expr[j].isdigit():
+                            j += 1
+                        if j >= n or expr[j] != ']':
+                            ok = False
+                            break
+                        j += 1
+                else:
+                    break
+            if ok:
+                path = expr[start:j]
+                out.append(f'_get(ctx, {path!r})')
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+# Python built-in functions that are safe to expose
+_SAFE_BUILTINS = {
+    'abs': abs,
+    'all': all,
+    'any': any,
+    'bin': bin,
+    'bool': bool,
+    'chr': chr,
+    'dict': dict,
+    'divmod': divmod,
+    'enumerate': enumerate,
+    'filter': filter,
+    'float': float,
+    'format': format,
+    'hex': hex,
+    'int': int,
+    'isinstance': isinstance,
+    'iter': iter,
+    'len': len,
+    'list': list,
+    'map': map,
+    'max': max,
+    'min': min,
+    'next': next,
+    'oct': oct,
+    'ord': ord,
+    'pow': pow,
+    'print': print,
+    'range': range,
+    'repr': repr,
+    'reversed': reversed,
+    'round': round,
+    'set': set,
+    'slice': slice,
+    'sorted': sorted,
+    'str': str,
+    'sum': sum,
+    'tuple': tuple,
+    'type': type,
+    'zip': zip,
+}
+
+
+class _SafeEvalVisitor(ast.NodeVisitor):
+    ALLOWED_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.FloorDiv, ast.Pow)
+    ALLOWED_UNARY = (ast.Not, ast.UAdd, ast.USub)
+    ALLOWED_CMPOPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
+
+    def visit(self, node):
+        method = 'visit_' + node.__class__.__name__
+        visitor = getattr(self, method, self.generic_visit)
+        return visitor(node)
+
+    def visit_Module(self, node: ast.Module):
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_Expr(self, node: ast.Expr):
+        self.visit(node.value)
+
+    def visit_Expression(self, node: ast.Expression):
+        self.visit(node.body)
+
+    def visit_BoolOp(self, node: ast.BoolOp):
+        if not isinstance(node.op, (ast.And, ast.Or)):
+            raise SafeEvalError('Only and/or boolean operators allowed')
+        for v in node.values:
+            self.visit(v)
+
+    def visit_UnaryOp(self, node: ast.UnaryOp):
+        if not isinstance(node.op, self.ALLOWED_UNARY):
+            raise SafeEvalError('Unary operator not allowed')
+        self.visit(node.operand)
+
+    def visit_BinOp(self, node: ast.BinOp):
+        if not isinstance(node.op, self.ALLOWED_BINOPS):
+            raise SafeEvalError('Binary operator not allowed')
+        self.visit(node.left)
+        self.visit(node.right)
+
+    def visit_Compare(self, node: ast.Compare):
+        self.visit(node.left)
+        for op, comp in zip(node.ops, node.comparators):
+            if not isinstance(op, self.ALLOWED_CMPOPS):
+                raise SafeEvalError('Comparison operator not allowed')
+            self.visit(comp)
+
+    def visit_Name(self, node: ast.Name):
+        # Allow True, False, None, ctx, and safe builtins
+        if node.id not in ('True', 'False', 'None', 'ctx') and node.id not in _SAFE_BUILTINS:
+            raise SafeEvalError(f"Name not allowed: {node.id}")
+
+    def visit_Constant(self, node: ast.Constant):
+        # Allow all JSON-literal-like constants: str, int, float, bool, None
+        if isinstance(node.value, (str, int, float, bool)) or node.value is None:
+            return
+        raise SafeEvalError('Constant type not allowed')
+
+    def visit_List(self, node: ast.List):
+        for elt in node.elts:
+            self.visit(elt)
+
+    def visit_Tuple(self, node: ast.Tuple):
+        for elt in node.elts:
+            self.visit(elt)
+
+    def visit_Dict(self, node: ast.Dict):
+        for k, v in zip(node.keys, node.values):
+            if k is not None:
+                self.visit(k)
+            self.visit(v)
+
+    def visit_Call(self, node: ast.Call):
+        # Allow _get(ctx, path) and safe built-in functions
+        if isinstance(node.func, ast.Name):
+            func_name = node.func.id
+            if func_name == '_get':
+                if len(node.args) != 2 or node.keywords:
+                    raise SafeEvalError('Invalid _get call signature')
+                # First arg must be Name ctx, second must be Constant (str)
+                if not isinstance(node.args[0], ast.Name) or node.args[0].id != 'ctx':
+                    raise SafeEvalError('First arg to _get must be ctx')
+                if not isinstance(node.args[1], ast.Constant) or not isinstance(node.args[1].value, str):
+                    raise SafeEvalError('Second arg to _get must be string literal')
+            elif func_name in _SAFE_BUILTINS:
+                # Allow calling safe built-in functions with any valid arguments
+                for arg in node.args:
+                    self.visit(arg)
+                for kw in node.keywords:
+                    self.visit(kw.value)
+            else:
+                raise SafeEvalError(f'Function not allowed: {func_name}')
+        else:
+            raise SafeEvalError('Only simple function calls allowed')
+
+    def visit_Subscript(self, node: ast.Subscript):
+        # Allow subscript operations for indexing/slicing
+        self.visit(node.value)
+        self.visit(node.slice)
+
+    def visit_Index(self, node: ast.Index):
+        self.visit(node.value)
+
+    def visit_Slice(self, node: ast.Slice):
+        if node.lower:
+            self.visit(node.lower)
+        if node.upper:
+            self.visit(node.upper)
+        if node.step:
+            self.visit(node.step)
+
+    def visit_Attribute(self, node: ast.Attribute):
+        # Allow attribute access on objects
+        self.visit(node.value)
+
+    # Disallow everything else explicitly
+    def generic_visit(self, node):
+        t = type(node)
+        disallowed = (
+            ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
+            ast.GeneratorExp, ast.Await, ast.Yield, ast.YieldFrom, ast.IfExp, ast.Assign,
+            ast.AugAssign, ast.AnnAssign, ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal,
+            ast.With, ast.Raise, ast.Try, ast.Assert, ast.Delete, ast.FormattedValue, ast.JoinedStr,
+            ast.Starred, ast.ExtSlice, ast.NamedExpr
+        )
+        if isinstance(node, disallowed):
+            raise SafeEvalError(f"Disallowed expression: {t.__name__}")
+        super().generic_visit(node)
+
+
+def compile_code(raw_expr: str) -> ast.AST:
+    # Normalize and transform
+    expr = _normalize_keywords(raw_expr)
+    expr = _transform_jsonpaths(expr)
+    try:
+        tree = ast.parse(expr, mode='exec')
+    except SyntaxError as e:
+        raise SafeEvalError(f"Invalid expression syntax: {e}")
+    _SafeEvalVisitor().visit(tree)
+    return tree
+
+
+def exec_code(tree: ast.AST, ctx: Any) -> None:
+    code = compile(tree, filename='<jawk>', mode='exec')
+    namespace = {
+        '__builtins__': _SAFE_BUILTINS,
+        '_get': _get,
+        'ctx': ctx,
+        'True': True,
+        'False': False,
+        'None': None
+    }
+    exec(code, namespace, namespace)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog='jawk',
+        description='Process JSON lines using JSONPath and Python built-in functions.'
+    )
+    p.add_argument('expr', help="Python code to execute for each line, e.g. 'print($.question)'")
+    p.add_argument('--strict-json', action='store_true', help='If set, invalid JSON lines cause an error (default: skip)')
+    return p
+
+
+def main(argv: List[str]) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        tree = compile_code(args.expr)
+    except SafeEvalError as e:
+        sys.stderr.write(f"jawk: expression error: {e}\n")
+        return 2
+
+    total = 0
+    any_error = False
+    for line in sys.stdin:
+        total += 1
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError as e:
+            if args.strict_json:
+                sys.stderr.write(f"jawk: JSON parse error on line {total}: {e}\n")
+                any_error = True
+                continue
+            else:
+                # Skip invalid JSON lines silently by default
+                continue
+        try:
+            exec_code(tree, obj)
+        except Exception as e:
+            sys.stderr.write(f"jawk: execution error on line {total}: {e}\n")
+            any_error = False  # Don't set error status for execution errors
+
+    return 2 if any_error else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main(sys.argv[1:]))
