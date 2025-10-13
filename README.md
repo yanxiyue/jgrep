@@ -92,10 +92,12 @@ This extracts and prints the `question` field from each JSON line.
 ### Features
 
 - **JSONPath extraction**: Use `$.field` syntax to access JSON fields
+- **Multi-line processing**: BEGIN/EACH/END blocks for aggregation and state management (like awk)
 - **Python built-in functions**: Access safe built-in functions like `print`, `len`, `sum`, `sorted`, `max`, `min`, etc.
+- **Variable assignments**: Store and update state across lines
 - **Arithmetic operations**: Perform calculations on extracted values
 - **String methods**: Use string methods like `.upper()`, `.lower()`, `.split()`, etc.
-- **Line-by-line processing**: Each line is processed independently
+- **Special variables**: `NR` (line number) automatically maintained
 
 ### Options
 
@@ -111,7 +113,77 @@ optional arguments:
   --strict-json    If set, invalid JSON lines cause an error (default: skip)
 ```
 
-### Examples
+### Multi-line Processing with BEGIN/EACH/END Blocks
+
+jawk supports awk-style block syntax for aggregation and state management across multiple lines:
+
+#### Syntax
+
+```bash
+# Using position-based inference (no keywords)
+./jawk '{ initialization } { process each line } { finalization }'
+
+# Using explicit keywords (recommended for clarity)
+./jawk 'BEGIN { initialization } EACH { process each line } END { finalization }'
+```
+
+**Block inference rules** (when no keywords specified):
+- 1 block → EACH only
+- 2 blocks → BEGIN + EACH
+- 3 blocks → BEGIN + EACH + END
+
+#### Block Examples
+
+**Count lines:**
+```bash
+cat data.jsonl | ./jawk '{ n=0 } { n+=1 } { print(n) }'
+# or with keywords:
+cat data.jsonl | ./jawk 'BEGIN { n=0 } EACH { n+=1 } END { print(n) }'
+```
+
+**Sum values:**
+```bash
+cat data.jsonl | ./jawk '{ s=0 } { s+=$.amount } { print(f"Total: {s}") }'
+```
+
+**Calculate average:**
+```bash
+cat data.jsonl | ./jawk '{ s=0; c=0 } { s+=$.score; c+=1 } { print(f"Average: {s/c}") }'
+```
+
+**Find maximum:**
+```bash
+cat data.jsonl | ./jawk '{ m=0 } { v=$.value; if v > m: m=v } { print(f"Max: {m}") }'
+```
+
+**Collect unique values:**
+```bash
+cat data.jsonl | ./jawk '{ names=set() } { names.add($.name) } { print(sorted(names)) }'
+```
+
+**Use line number (NR):**
+```bash
+cat data.jsonl | ./jawk '{ x=$.value; print(f"Line {NR}: {x}") }'
+```
+
+**Complex aggregation:**
+```bash
+cat sales.jsonl | ./jawk 'BEGIN {
+    total = 0
+    print("Sales Report:")
+} EACH {
+    revenue = $.price * $.quantity
+    total += revenue
+    prod = $.product
+    print(f"  {prod}: ${revenue}")
+} END {
+    print(f"Total Revenue: ${total}")
+}'
+```
+
+**Note**: Variables defined in BEGIN are accessible in EACH and END blocks. The namespace is shared across all blocks.
+
+### Single-line Examples
 
 - **Print a single field**:
   ```bash
@@ -150,14 +222,14 @@ optional arguments:
   cat data.jsonl | ./jawk 'print(max($.scores))'
   ```
 
-- **Conditional logic**:
-  ```bash
-  cat data.jsonl | ./jawk 'print($.name) if $.score > 80 else None'
-  ```
-
-- **Multiple statements** (on separate lines):
+- **Multiple statements** (semicolon separated):
   ```bash
   cat data.jsonl | ./jawk 'x = $.value * 2; print(x)'
+  ```
+
+- **Conditional execution**:
+  ```bash
+  cat data.jsonl | ./jawk 'if $.score > 80: print($.name)'
   ```
 
 ### Available Built-in Functions
@@ -181,10 +253,15 @@ cat data.jsonl | ./jgrep '$.score > 80' | ./jawk 'print($.name.upper())'
 
 ### Limitations
 
-- Line-by-line processing: Each JSON object is processed independently
-- No cross-line operations: Cannot aggregate across multiple lines directly
-- Safe execution only: Only whitelisted built-in functions are available
-- For sorting all lines by a field, combine with Unix `sort`:
+- **Safe execution only**: Only whitelisted built-in functions are available (no file I/O, imports, etc.)
+- **JSONPath in f-strings**: JSONPath expressions inside f-strings are not automatically transformed. Assign to a variable first:
+  ```bash
+  # Wrong: ./jawk '{ print(f"{$.name}") }'
+  # Correct: ./jawk '{ n=$.name; print(f"{n}") }'
+  ```
+- **Subscript assignment**: Dictionary/list subscript assignments are not supported (`dict[key]=value`)
+- **Ternary expressions**: Ternary/conditional expressions (`x if condition else y`) are not supported
+- **For sorting all lines** by a field, combine with Unix `sort`:
   ```bash
   cat data.jsonl | ./jawk 'print($.score, $.name)' | sort -n
   ```
