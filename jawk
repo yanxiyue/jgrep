@@ -197,8 +197,21 @@ def _transform_jsonpaths(expr: str) -> str:
                     if j >= n or not (expr[j].isalpha() or expr[j] == '_' or expr[j] == '$'):
                         ok = False
                         break
+                    # Read identifier, but stop at '(' which indicates method call
                     while j < n and (expr[j].isalnum() or expr[j] == '_' or expr[j] == '$'):
                         j += 1
+                    # Check if this is a method call (next char is '(')
+                    # If so, don't include this field in JSONPath - it's a Python method
+                    if j < n and expr[j] == '(':
+                        # Backtrack to before the last dot and identifier
+                        # We need to find where the last field started
+                        k = j - 1
+                        while k > start and (expr[k].isalnum() or expr[k] == '_' or expr[k] == '$'):
+                            k -= 1
+                        # k now points to the '.' before the method name
+                        if k > start and expr[k] == '.':
+                            j = k  # Stop before the method call
+                        break
                 elif c == '[':
                     j += 1
                     if j >= n:
@@ -240,7 +253,7 @@ def _transform_jsonpaths(expr: str) -> str:
                         j += 1
                 else:
                     break
-            if ok:
+            if ok and j > start + 1:  # Make sure we actually captured something
                 path = expr[start:j]
                 out.append(f'_get(ctx, {path!r})')
                 i = j
@@ -296,7 +309,7 @@ _SAFE_BUILTINS = {
 class _SafeEvalVisitor(ast.NodeVisitor):
     ALLOWED_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.FloorDiv, ast.Pow)
     ALLOWED_UNARY = (ast.Not, ast.UAdd, ast.USub)
-    ALLOWED_CMPOPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn)
+    ALLOWED_CMPOPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Is, ast.IsNot)
 
     def visit(self, node):
         method = 'visit_' + node.__class__.__name__
@@ -338,8 +351,17 @@ class _SafeEvalVisitor(ast.NodeVisitor):
             self.visit(comp)
 
     def visit_Name(self, node: ast.Name):
-        # Allow True, False, None, ctx, and safe builtins
-        if node.id not in ('True', 'False', 'None', 'ctx') and node.id not in _SAFE_BUILTINS:
+        # Allow True, False, None, ctx, safe builtins, NR, and user-defined variables
+        # We now allow assignments, so we need to allow reading user variables too
+        # Only block dangerous built-in names
+        dangerous_names = {
+            '__import__', '__builtins__', '__name__', '__file__', '__loader__',
+            'eval', 'exec', 'compile', 'open', 'input', '__dict__', '__class__',
+            'globals', 'locals', 'vars', 'dir', 'getattr', 'setattr', 'delattr',
+            'hasattr', 'callable', 'classmethod', 'staticmethod', 'property',
+            'super', 'object', 'BaseException', 'Exception',
+        }
+        if node.id in dangerous_names:
             raise SafeEvalError(f"Name not allowed: {node.id}")
 
     def visit_Constant(self, node: ast.Constant):
@@ -363,7 +385,7 @@ class _SafeEvalVisitor(ast.NodeVisitor):
             self.visit(v)
 
     def visit_Call(self, node: ast.Call):
-        # Allow _get(ctx, path) and safe built-in functions
+        # Allow _get(ctx, path), safe built-in functions, and method calls
         if isinstance(node.func, ast.Name):
             func_name = node.func.id
             if func_name == '_get':
@@ -374,6 +396,7 @@ class _SafeEvalVisitor(ast.NodeVisitor):
                     raise SafeEvalError('First arg to _get must be ctx')
                 if not isinstance(node.args[1], ast.Constant) or not isinstance(node.args[1].value, str):
                     raise SafeEvalError('Second arg to _get must be string literal')
+                # No need to visit args since we already checked them
             elif func_name in _SAFE_BUILTINS:
                 # Allow calling safe built-in functions with any valid arguments
                 for arg in node.args:
@@ -383,7 +406,12 @@ class _SafeEvalVisitor(ast.NodeVisitor):
             else:
                 raise SafeEvalError(f'Function not allowed: {func_name}')
         else:
-            raise SafeEvalError('Only simple function calls allowed')
+            # For any other callable (method calls, chained calls, etc.), recursively validate
+            self.visit(node.func)
+            for arg in node.args:
+                self.visit(arg)
+            for kw in node.keywords:
+                self.visit(kw.value)
 
     def visit_Subscript(self, node: ast.Subscript):
         # Allow subscript operations for indexing/slicing
@@ -405,19 +433,195 @@ class _SafeEvalVisitor(ast.NodeVisitor):
         # Allow attribute access on objects
         self.visit(node.value)
 
+    def visit_Assign(self, node: ast.Assign):
+        # Allow simple variable assignments (not subscript/attribute assignments)
+        for target in node.targets:
+            if not isinstance(target, ast.Name):
+                raise SafeEvalError('Only simple name assignments allowed (not subscript/attribute)')
+            # Allow any name for assignment target
+        self.visit(node.value)
+
+    def visit_AugAssign(self, node: ast.AugAssign):
+        # Allow augmented assignments like x += 1
+        if not isinstance(node.target, ast.Name):
+            raise SafeEvalError('Only simple name assignments allowed (not subscript/attribute)')
+        if not isinstance(node.op, self.ALLOWED_BINOPS):
+            raise SafeEvalError('Augmented assignment operator not allowed')
+        self.visit(node.value)
+
+    def visit_JoinedStr(self, node: ast.JoinedStr):
+        # Allow f-strings
+        for value in node.values:
+            self.visit(value)
+
+    def visit_FormattedValue(self, node: ast.FormattedValue):
+        # Allow f-string values
+        self.visit(node.value)
+        if node.format_spec:
+            self.visit(node.format_spec)
+
     # Disallow everything else explicitly
     def generic_visit(self, node):
         t = type(node)
         disallowed = (
             ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
-            ast.GeneratorExp, ast.Await, ast.Yield, ast.YieldFrom, ast.IfExp, ast.Assign,
-            ast.AugAssign, ast.AnnAssign, ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal,
-            ast.With, ast.Raise, ast.Try, ast.Assert, ast.Delete, ast.FormattedValue, ast.JoinedStr,
+            ast.GeneratorExp, ast.Await, ast.Yield, ast.YieldFrom, ast.IfExp,
+            ast.AnnAssign, ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal,
+            ast.With, ast.Raise, ast.Try, ast.Assert, ast.Delete,
             ast.Starred, ast.ExtSlice, ast.NamedExpr
         )
         if isinstance(node, disallowed):
             raise SafeEvalError(f"Disallowed expression: {t.__name__}")
         super().generic_visit(node)
+
+
+def _extract_block_content(expr: str, start: int) -> Tuple[str, int]:
+    """
+    Extract content from start until matching '}'.
+    Handles nested braces and string literals.
+
+    Returns: (content, position_after_closing_brace)
+    """
+    n = len(expr)
+    depth = 1
+    in_str = False
+    quote = ''
+    esc = False
+    i = start
+
+    while i < n and depth > 0:
+        ch = expr[i]
+
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == '\\':
+                esc = True
+            elif ch == quote:
+                in_str = False
+        else:
+            if ch in ('"', "'"):
+                in_str = True
+                quote = ch
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+
+        i += 1
+
+    if depth > 0:
+        raise SafeEvalError("Unclosed '{' in block")
+
+    # Return content (excluding closing '}')
+    return expr[start:i-1].strip(), i
+
+
+def _extract_blocks(expr: str) -> List[Tuple[str, str]]:
+    """
+    Extract {...} blocks and their optional keywords.
+
+    Returns: [(keyword, code), ...]
+    Example: "BEGIN { x=0 } { y=1 }" -> [('BEGIN', 'x=0'), ('', 'y=1')]
+    """
+    blocks = []
+    i = 0
+    n = len(expr)
+
+    while i < n:
+        # Skip whitespace
+        while i < n and expr[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        # Check for keyword
+        keyword = ''
+        for kw in ['BEGIN', 'EACH', 'END']:
+            if expr[i:i+len(kw)].upper() == kw:
+                # Verify it's a complete word (not part of identifier)
+                end_pos = i + len(kw)
+                if end_pos >= n or not (expr[end_pos].isalnum() or expr[end_pos] == '_'):
+                    keyword = kw
+                    i = end_pos
+                    break
+
+        # Skip whitespace after keyword
+        while i < n and expr[i].isspace():
+            i += 1
+
+        # Expect '{'
+        if i >= n or expr[i] != '{':
+            if keyword:
+                raise SafeEvalError(f"Expected '{{' after {keyword}")
+            break  # No more blocks
+
+        # Extract block content (handle nested braces and strings)
+        i += 1  # skip '{'
+        code, i = _extract_block_content(expr, i)
+        blocks.append((keyword, code))
+
+    return blocks
+
+
+def _parse_sections(expr: str) -> dict:
+    """
+    Parse expression into BEGIN/EACH/END sections.
+
+    Position-based inference (when no keywords):
+      - 1 block:  EACH
+      - 2 blocks: BEGIN, EACH
+      - 3 blocks: BEGIN, EACH, END
+      - >3 blocks: ERROR
+
+    With keywords: use keyword to override position inference
+
+    Returns:
+      {'begin': str|None, 'each': str|None, 'end': str|None}
+    """
+
+    # Step 1: Find all {...} blocks (ignore those inside strings)
+    blocks = _extract_blocks(expr)
+
+    if not blocks:
+        # No braces, entire expr is EACH block
+        return {'begin': None, 'each': expr.strip() if expr.strip() else None, 'end': None}
+
+    if len(blocks) > 3:
+        raise SafeEvalError("Maximum 3 blocks allowed")
+
+    # Step 2: Assign blocks based on keywords or position
+    result = {'begin': None, 'each': None, 'end': None}
+
+    # First pass: assign blocks with explicit keywords
+    for keyword, code in blocks:
+        if keyword:
+            key = keyword.lower()
+            if result[key]:
+                raise SafeEvalError(f"Duplicate {keyword} block")
+            result[key] = code
+
+    # Second pass: assign blocks without keywords by position
+    unassigned_blocks = [code for keyword, code in blocks if not keyword]
+
+    if len(blocks) == 1:
+        # 1 block = EACH
+        if not result['each']:
+            result['each'] = unassigned_blocks[0] if unassigned_blocks else blocks[0][1]
+    elif len(blocks) == 2:
+        # 2 blocks = BEGIN + EACH
+        slots = ['begin', 'each']
+        for slot in slots:
+            if not result[slot] and unassigned_blocks:
+                result[slot] = unassigned_blocks.pop(0)
+    elif len(blocks) == 3:
+        # 3 blocks = BEGIN + EACH + END
+        slots = ['begin', 'each', 'end']
+        for slot in slots:
+            if not result[slot] and unassigned_blocks:
+                result[slot] = unassigned_blocks.pop(0)
+
+    return result
 
 
 def compile_code(raw_expr: str) -> ast.AST:
@@ -432,16 +636,34 @@ def compile_code(raw_expr: str) -> ast.AST:
     return tree
 
 
-def exec_code(tree: ast.AST, ctx: Any) -> None:
-    code = compile(tree, filename='<jawk>', mode='exec')
-    namespace = {
+def _create_namespace() -> dict:
+    """
+    Create a shared namespace for executing code.
+    Contains safe builtins and special variables.
+    """
+    return {
         '__builtins__': _SAFE_BUILTINS,
         '_get': _get,
-        'ctx': ctx,
         'True': True,
         'False': False,
-        'None': None
+        'None': None,
+        'NR': 0,  # Number of Records (line number)
     }
+
+
+def exec_code(tree: ast.AST, ctx: Any, namespace: dict = None) -> None:
+    """
+    Execute compiled AST code with given context.
+
+    Args:
+        tree: Compiled AST
+        ctx: JSON object for current line (or None for BEGIN/END)
+        namespace: Shared namespace dict (created if not provided)
+    """
+    code = compile(tree, filename='<jawk>', mode='exec')
+    if namespace is None:
+        namespace = _create_namespace()
+    namespace['ctx'] = ctx
     exec(code, namespace, namespace)
 
 
@@ -458,34 +680,79 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: List[str]) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    # Parse expression into BEGIN/EACH/END sections
     try:
-        tree = compile_code(args.expr)
+        sections = _parse_sections(args.expr)
+    except SafeEvalError as e:
+        sys.stderr.write(f"jawk: expression parse error: {e}\n")
+        return 2
+
+    # Compile each section
+    begin_tree = None
+    each_tree = None
+    end_tree = None
+
+    try:
+        if sections['begin']:
+            begin_tree = compile_code(sections['begin'])
+        if sections['each']:
+            each_tree = compile_code(sections['each'])
+        if sections['end']:
+            end_tree = compile_code(sections['end'])
     except SafeEvalError as e:
         sys.stderr.write(f"jawk: expression error: {e}\n")
         return 2
 
+    # Create shared namespace
+    namespace = _create_namespace()
+
+    # Execute BEGIN block
+    if begin_tree:
+        try:
+            exec_code(begin_tree, None, namespace)
+        except Exception as e:
+            sys.stderr.write(f"jawk: BEGIN block error: {e}\n")
+            return 2
+
+    # Process each line with EACH block
     total = 0
     any_error = False
-    for line in sys.stdin:
-        total += 1
-        s = line.strip()
-        if not s:
-            continue
-        try:
-            obj = json.loads(s)
-        except json.JSONDecodeError as e:
-            if args.strict_json:
-                sys.stderr.write(f"jawk: JSON parse error on line {total}: {e}\n")
-                any_error = True
+    if each_tree:
+        for line in sys.stdin:
+            total += 1
+            namespace['NR'] = total
+            s = line.strip()
+            if not s:
                 continue
-            else:
-                # Skip invalid JSON lines silently by default
-                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError as e:
+                if args.strict_json:
+                    sys.stderr.write(f"jawk: JSON parse error on line {total}: {e}\n")
+                    any_error = True
+                    continue
+                else:
+                    # Skip invalid JSON lines silently by default
+                    continue
+            try:
+                exec_code(each_tree, obj, namespace)
+            except Exception as e:
+                sys.stderr.write(f"jawk: execution error on line {total}: {e}\n")
+                any_error = False  # Don't set error status for execution errors
+    else:
+        # No EACH block, just read through stdin to get line count
+        for line in sys.stdin:
+            total += 1
+            namespace['NR'] = total
+
+    # Execute END block
+    if end_tree:
         try:
-            exec_code(tree, obj)
+            exec_code(end_tree, None, namespace)
         except Exception as e:
-            sys.stderr.write(f"jawk: execution error on line {total}: {e}\n")
-            any_error = False  # Don't set error status for execution errors
+            sys.stderr.write(f"jawk: END block error: {e}\n")
+            # Don't return error for END block failures
 
     return 2 if any_error else 0
 
