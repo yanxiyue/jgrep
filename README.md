@@ -186,6 +186,13 @@ cat sales.jsonl | ./jawk 'BEGIN {
 
 ### Single-line Examples
 
+- **Print the entire JSON object** (using `$`):
+  ```bash
+  cat data.jsonl | ./jawk 'print($)'
+  # Or format with json.dumps:
+  cat data.jsonl | ./jawk 'import json; print(json.dumps($, indent=2))'
+  ```
+
 - **Print a single field**:
   ```bash
   cat data.jsonl | ./jawk 'print($.question)'

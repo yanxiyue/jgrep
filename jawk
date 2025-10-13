@@ -239,7 +239,8 @@ def _extract_jsonpath_at(expr: str, start: int) -> Tuple[str, int]:
         else:
             break
 
-    if ok and j > start + 1:  # Make sure we actually captured something
+    # Allow bare '$' to represent the root object
+    if ok and j > start:  # Changed from j > start + 1 to allow bare $
         return expr[start:j], j
     return None, start
 
