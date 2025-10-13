@@ -232,6 +232,12 @@ cat sales.jsonl | ./jawk 'BEGIN {
   cat data.jsonl | ./jawk 'if $.score > 80: print($.name)'
   ```
 
+- **F-strings with JSONPath** (directly use JSONPath in f-strings):
+  ```bash
+  cat data.jsonl | ./jawk 'print(f"Name: {$.name}, Age: {$.age}")'
+  cat data.jsonl | ./jawk 'print(f"Price: ${$.price:.2f}")'
+  ```
+
 ### Available Built-in Functions
 
 Safe Python built-in functions available in jawk:
@@ -254,11 +260,6 @@ cat data.jsonl | ./jgrep '$.score > 80' | ./jawk 'print($.name.upper())'
 ### Limitations
 
 - **Safe execution only**: Only whitelisted built-in functions are available (no file I/O, imports, etc.)
-- **JSONPath in f-strings**: JSONPath expressions inside f-strings are not automatically transformed. Assign to a variable first:
-  ```bash
-  # Wrong: ./jawk '{ print(f"{$.name}") }'
-  # Correct: ./jawk '{ n=$.name; print(f"{n}") }'
-  ```
 - **Subscript assignment**: Dictionary/list subscript assignments are not supported (`dict[key]=value`)
 - **Ternary expressions**: Ternary/conditional expressions (`x if condition else y`) are not supported
 - **For sorting all lines** by a field, combine with Unix `sort`:
