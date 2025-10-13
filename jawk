@@ -159,107 +159,195 @@ def _normalize_keywords(expr: str) -> str:
     return ''.join(out)
 
 
+def _extract_jsonpath_at(expr: str, start: int) -> Tuple[str, int]:
+    """
+    Extract a JSONPath starting at position start (which should point to '$').
+
+    Returns:
+        (path_string, end_position) if valid JSONPath found
+        (None, start) if not a valid JSONPath
+    """
+    n = len(expr)
+    i = start
+
+    if i >= n or expr[i] != '$':
+        return None, start
+
+    j = i + 1
+    ok = True
+
+    while j < n:
+        c = expr[j]
+        if c == '.':
+            j += 1
+            if j >= n or not (expr[j].isalpha() or expr[j] == '_' or expr[j] == '$'):
+                ok = False
+                break
+            # Read identifier, but stop at '(' which indicates method call
+            while j < n and (expr[j].isalnum() or expr[j] == '_' or expr[j] == '$'):
+                j += 1
+            # Check if this is a method call (next char is '(')
+            # If so, don't include this field in JSONPath - it's a Python method
+            if j < n and expr[j] == '(':
+                # Backtrack to before the last dot and identifier
+                k = j - 1
+                while k > start and (expr[k].isalnum() or expr[k] == '_' or expr[k] == '$'):
+                    k -= 1
+                # k now points to the '.' before the method name
+                if k > start and expr[k] == '.':
+                    j = k  # Stop before the method call
+                break
+        elif c == '[':
+            j += 1
+            if j >= n:
+                ok = False
+                break
+            if expr[j] in ('"', "'"):
+                q = expr[j]
+                j += 1
+                esc = False
+                while j < n:
+                    cj = expr[j]
+                    if esc:
+                        esc = False
+                    elif cj == '\\':
+                        esc = True
+                    elif cj == q:
+                        break
+                    j += 1
+                if j >= n or expr[j] != q:
+                    ok = False
+                    break
+                j += 1
+                if j >= n or expr[j] != ']':
+                    ok = False
+                    break
+                j += 1
+            else:
+                # integer index with optional leading '-'
+                if expr[j] == '-':
+                    j += 1
+                if j >= n or not expr[j].isdigit():
+                    ok = False
+                    break
+                while j < n and expr[j].isdigit():
+                    j += 1
+                if j >= n or expr[j] != ']':
+                    ok = False
+                    break
+                j += 1
+        else:
+            break
+
+    if ok and j > start + 1:  # Make sure we actually captured something
+        return expr[start:j], j
+    return None, start
+
+
 def _transform_jsonpaths(expr: str) -> str:
-    # Replace JSONPath occurrences with _get(ctx, "<path>") outside strings
+    """
+    Replace JSONPath occurrences with _get(ctx, "<path>") calls.
+    Handles both regular code and f-string expressions.
+    """
     out = []
     i = 0
     n = len(expr)
     in_str = False
+    in_fstring = False
     quote = ''
     esc = False
+    fstring_brace_depth = 0
+
     while i < n:
         ch = expr[i]
-        if in_str:
+
+        # Handle escape sequences
+        if esc:
             out.append(ch)
-            if esc:
-                esc = False
-            elif ch == '\\':
-                esc = True
-            elif ch == quote:
-                in_str = False
+            esc = False
             i += 1
             continue
-        if ch in ('"', "'"):
+
+        if ch == '\\':
+            out.append(ch)
+            esc = True
+            i += 1
+            continue
+
+        # Detect f-string start (f" or f')
+        if not in_str and i > 0 and expr[i-1] == 'f' and ch in ('"', "'"):
+            in_fstring = True
             in_str = True
+            quote = ch
+            fstring_brace_depth = 0
+            out.append(ch)
+            i += 1
+            continue
+
+        # Regular string start
+        if not in_str and ch in ('"', "'"):
+            in_str = True
+            in_fstring = False
             quote = ch
             out.append(ch)
             i += 1
             continue
-        if ch == '$':
-            # Parse a JSONPath starting at i
-            start = i
-            j = i + 1
-            ok = True
-            while j < n:
-                c = expr[j]
-                if c == '.':
-                    j += 1
-                    if j >= n or not (expr[j].isalpha() or expr[j] == '_' or expr[j] == '$'):
-                        ok = False
-                        break
-                    # Read identifier, but stop at '(' which indicates method call
-                    while j < n and (expr[j].isalnum() or expr[j] == '_' or expr[j] == '$'):
-                        j += 1
-                    # Check if this is a method call (next char is '(')
-                    # If so, don't include this field in JSONPath - it's a Python method
-                    if j < n and expr[j] == '(':
-                        # Backtrack to before the last dot and identifier
-                        # We need to find where the last field started
-                        k = j - 1
-                        while k > start and (expr[k].isalnum() or expr[k] == '_' or expr[k] == '$'):
-                            k -= 1
-                        # k now points to the '.' before the method name
-                        if k > start and expr[k] == '.':
-                            j = k  # Stop before the method call
-                        break
-                elif c == '[':
-                    j += 1
-                    if j >= n:
-                        ok = False
-                        break
-                    if expr[j] in ('"', "'"):
-                        q = expr[j]
-                        j += 1
-                        esc2 = False
-                        while j < n:
-                            cj = expr[j]
-                            if esc2:
-                                esc2 = False
-                            elif cj == '\\':
-                                esc2 = True
-                            elif cj == q:
-                                break
-                            j += 1
-                        if j >= n or expr[j] != q:
-                            ok = False
-                            break
-                        j += 1
-                        if j >= n or expr[j] != ']':
-                            ok = False
-                            break
-                        j += 1
-                    else:
-                        # integer index with optional leading '-'
-                        if expr[j] == '-':
-                            j += 1
-                        if j >= n or not expr[j].isdigit():
-                            ok = False
-                            break
-                        while j < n and expr[j].isdigit():
-                            j += 1
-                        if j >= n or expr[j] != ']':
-                            ok = False
-                            break
-                        j += 1
+
+        # String end
+        if in_str and ch == quote:
+            in_str = False
+            in_fstring = False
+            out.append(ch)
+            i += 1
+            continue
+
+        # Inside f-string: handle braces
+        if in_fstring:
+            if ch == '{':
+                if i + 1 < n and expr[i+1] == '{':
+                    # Escaped brace {{
+                    out.append('{{')
+                    i += 2
+                    continue
                 else:
-                    break
-            if ok and j > start + 1:  # Make sure we actually captured something
-                path = expr[start:j]
+                    # Start of code block
+                    fstring_brace_depth += 1
+                    out.append(ch)
+                    i += 1
+                    continue
+            elif ch == '}':
+                if i + 1 < n and expr[i+1] == '}':
+                    # Escaped brace }}
+                    out.append('}}')
+                    i += 2
+                    continue
+                else:
+                    # End of code block
+                    fstring_brace_depth -= 1
+                    out.append(ch)
+                    i += 1
+                    continue
+
+            # Inside f-string code block: transform JSONPath
+            if fstring_brace_depth > 0 and ch == '$':
+                path, new_i = _extract_jsonpath_at(expr, i)
+                if path:
+                    out.append(f'_get(ctx, {path!r})')
+                    i = new_i
+                    continue
+
+        # Outside any string: transform JSONPath
+        if not in_str and ch == '$':
+            path, new_i = _extract_jsonpath_at(expr, i)
+            if path:
                 out.append(f'_get(ctx, {path!r})')
-                i = j
+                i = new_i
                 continue
+
+        # Regular character
         out.append(ch)
         i += 1
+
     return ''.join(out)
 
 
