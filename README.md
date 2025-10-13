@@ -93,8 +93,9 @@ This extracts and prints the `question` field from each JSON line.
 
 - **JSONPath extraction**: Use `$.field` syntax to access JSON fields
 - **Multi-line processing**: BEGIN/EACH/END blocks for aggregation and state management (like awk)
-- **Python built-in functions**: Access safe built-in functions like `print`, `len`, `sum`, `sorted`, `max`, `min`, etc.
-- **Variable assignments**: Store and update state across lines
+- **Full Python support**: Use all Python built-in functions, list comprehensions, lambda expressions, imports, etc.
+- **Module imports**: Import any Python module (`import math`, `from datetime import datetime`, etc.)
+- **Variable assignments**: Store and update state across lines (including dict/list subscript assignments)
 - **Arithmetic operations**: Perform calculations on extracted values
 - **String methods**: Use string methods like `.upper()`, `.lower()`, `.split()`, etc.
 - **Special variables**: `NR` (line number) automatically maintained
@@ -238,15 +239,35 @@ cat sales.jsonl | ./jawk 'BEGIN {
   cat data.jsonl | ./jawk 'print(f"Price: ${$.price:.2f}")'
   ```
 
-### Available Built-in Functions
+- **List comprehensions**:
+  ```bash
+  cat data.jsonl | ./jawk 'BEGIN { prices = [] } EACH { prices.append($.price) } END { doubled = [p*2 for p in prices]; print(doubled) }'
+  ```
 
-Safe Python built-in functions available in jawk:
+- **Lambda expressions**:
+  ```bash
+  cat data.jsonl | ./jawk 'BEGIN { data = [] } EACH { data.append(($.name, $.age)) } END { sorted_data = sorted(data, key=lambda x: x[1]); print(sorted_data) }'
+  ```
 
-- **Type conversions**: `int`, `float`, `str`, `bool`, `list`, `dict`, `tuple`, `set`
-- **Math**: `abs`, `divmod`, `max`, `min`, `pow`, `round`, `sum`
-- **Iteration**: `all`, `any`, `enumerate`, `filter`, `map`, `range`, `reversed`, `sorted`, `zip`
-- **Strings**: `chr`, `format`, `ord`, `repr`
-- **Other**: `len`, `print`, `type`, `isinstance`, `bin`, `hex`, `oct`
+- **Dictionary/list assignments**:
+  ```bash
+  cat data.jsonl | ./jawk 'BEGIN { counts = {} } EACH { p = $.product; counts[p] = counts.get(p, 0) + 1 } END { print(counts) }'
+  ```
+
+- **Module imports**:
+  ```bash
+  # Import math module
+  echo '{"value": 10}' | ./jawk 'import math; x = $.value; print(f"Square root: {math.sqrt(x)}")'
+
+  # Import in BEGIN block and use in EACH/END
+  cat data.jsonl | ./jawk 'BEGIN { import json; data = [] } EACH { data.append({"product": $.product, "revenue": $.price * $.quantity}) } END { print(json.dumps(data, indent=2)) }'
+
+  # Use from...import
+  echo '{"x": 5, "y": 3}' | ./jawk 'from math import pow, sqrt; result = sqrt(pow($.x, 2) + pow($.y, 2)); print(f"Distance: {result:.2f}")'
+
+  # Import regex module
+  cat data.jsonl | ./jawk 'BEGIN { import re; pattern = re.compile(r"^[AB]") } EACH { print(f"{$.product}: {bool(pattern.match($.product))}") }'
+  ```
 
 ### Combining jgrep and jawk
 
@@ -257,11 +278,16 @@ Filter with jgrep and process with jawk:
 cat data.jsonl | ./jgrep '$.score > 80' | ./jawk 'print($.name.upper())'
 ```
 
-### Limitations
+### Security and Limitations
 
-- **Safe execution only**: Only whitelisted built-in functions are available (no file I/O, imports, etc.)
-- **Subscript assignment**: Dictionary/list subscript assignments are not supported (`dict[key]=value`)
-- **Ternary expressions**: Ternary/conditional expressions (`x if condition else y`) are not supported
+jawk supports full Python syntax with minimal security restrictions:
+
+- **Allowed**: All Python built-in functions, imports, list comprehensions, lambda expressions, dictionary/list assignments, conditional expressions, etc.
+- **Blocked for security**:
+  - Dunder attribute access (e.g., `__class__`, `__dict__`, `__builtins__`) to prevent class introspection attacks
+- **Notes**:
+  - You can import any Python module (including `os`, `sys`, file I/O modules, etc.)
+  - Use responsibly - this is a powerful tool with minimal restrictions
 - **For sorting all lines** by a field, combine with Unix `sort`:
   ```bash
   cat data.jsonl | ./jawk 'print($.score, $.name)' | sort -n

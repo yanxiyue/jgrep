@@ -351,215 +351,22 @@ def _transform_jsonpaths(expr: str) -> str:
     return ''.join(out)
 
 
-# Python built-in functions that are safe to expose
-_SAFE_BUILTINS = {
-    'abs': abs,
-    'all': all,
-    'any': any,
-    'bin': bin,
-    'bool': bool,
-    'chr': chr,
-    'dict': dict,
-    'divmod': divmod,
-    'enumerate': enumerate,
-    'filter': filter,
-    'float': float,
-    'format': format,
-    'hex': hex,
-    'int': int,
-    'isinstance': isinstance,
-    'iter': iter,
-    'len': len,
-    'list': list,
-    'map': map,
-    'max': max,
-    'min': min,
-    'next': next,
-    'oct': oct,
-    'ord': ord,
-    'pow': pow,
-    'print': print,
-    'range': range,
-    'repr': repr,
-    'reversed': reversed,
-    'round': round,
-    'set': set,
-    'slice': slice,
-    'sorted': sorted,
-    'str': str,
-    'sum': sum,
-    'tuple': tuple,
-    'type': type,
-    'zip': zip,
-}
-
-
 class _SafeEvalVisitor(ast.NodeVisitor):
-    ALLOWED_BINOPS = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.FloorDiv, ast.Pow)
-    ALLOWED_UNARY = (ast.Not, ast.UAdd, ast.USub)
-    ALLOWED_CMPOPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Is, ast.IsNot)
-
-    def visit(self, node):
-        method = 'visit_' + node.__class__.__name__
-        visitor = getattr(self, method, self.generic_visit)
-        return visitor(node)
-
-    def visit_Module(self, node: ast.Module):
-        for stmt in node.body:
-            self.visit(stmt)
-
-    def visit_Expr(self, node: ast.Expr):
-        self.visit(node.value)
-
-    def visit_Expression(self, node: ast.Expression):
-        self.visit(node.body)
-
-    def visit_BoolOp(self, node: ast.BoolOp):
-        if not isinstance(node.op, (ast.And, ast.Or)):
-            raise SafeEvalError('Only and/or boolean operators allowed')
-        for v in node.values:
-            self.visit(v)
-
-    def visit_UnaryOp(self, node: ast.UnaryOp):
-        if not isinstance(node.op, self.ALLOWED_UNARY):
-            raise SafeEvalError('Unary operator not allowed')
-        self.visit(node.operand)
-
-    def visit_BinOp(self, node: ast.BinOp):
-        if not isinstance(node.op, self.ALLOWED_BINOPS):
-            raise SafeEvalError('Binary operator not allowed')
-        self.visit(node.left)
-        self.visit(node.right)
-
-    def visit_Compare(self, node: ast.Compare):
-        self.visit(node.left)
-        for op, comp in zip(node.ops, node.comparators):
-            if not isinstance(op, self.ALLOWED_CMPOPS):
-                raise SafeEvalError('Comparison operator not allowed')
-            self.visit(comp)
+    """Minimal AST visitor that only blocks dangerous dunder attribute access."""
 
     def visit_Name(self, node: ast.Name):
-        # Allow True, False, None, ctx, safe builtins, NR, and user-defined variables
-        # We now allow assignments, so we need to allow reading user variables too
-        # Only block dangerous built-in names
-        dangerous_names = {
-            '__import__', '__builtins__', '__name__', '__file__', '__loader__',
-            'eval', 'exec', 'compile', 'open', 'input', '__dict__', '__class__',
-            'globals', 'locals', 'vars', 'dir', 'getattr', 'setattr', 'delattr',
-            'hasattr', 'callable', 'classmethod', 'staticmethod', 'property',
-            'super', 'object', 'BaseException', 'Exception',
-        }
-        if node.id in dangerous_names:
-            raise SafeEvalError(f"Name not allowed: {node.id}")
-
-    def visit_Constant(self, node: ast.Constant):
-        # Allow all JSON-literal-like constants: str, int, float, bool, None
-        if isinstance(node.value, (str, int, float, bool)) or node.value is None:
-            return
-        raise SafeEvalError('Constant type not allowed')
-
-    def visit_List(self, node: ast.List):
-        for elt in node.elts:
-            self.visit(elt)
-
-    def visit_Tuple(self, node: ast.Tuple):
-        for elt in node.elts:
-            self.visit(elt)
-
-    def visit_Dict(self, node: ast.Dict):
-        for k, v in zip(node.keys, node.values):
-            if k is not None:
-                self.visit(k)
-            self.visit(v)
-
-    def visit_Call(self, node: ast.Call):
-        # Allow _get(ctx, path), safe built-in functions, and method calls
-        if isinstance(node.func, ast.Name):
-            func_name = node.func.id
-            if func_name == '_get':
-                if len(node.args) != 2 or node.keywords:
-                    raise SafeEvalError('Invalid _get call signature')
-                # First arg must be Name ctx, second must be Constant (str)
-                if not isinstance(node.args[0], ast.Name) or node.args[0].id != 'ctx':
-                    raise SafeEvalError('First arg to _get must be ctx')
-                if not isinstance(node.args[1], ast.Constant) or not isinstance(node.args[1].value, str):
-                    raise SafeEvalError('Second arg to _get must be string literal')
-                # No need to visit args since we already checked them
-            elif func_name in _SAFE_BUILTINS:
-                # Allow calling safe built-in functions with any valid arguments
-                for arg in node.args:
-                    self.visit(arg)
-                for kw in node.keywords:
-                    self.visit(kw.value)
-            else:
-                raise SafeEvalError(f'Function not allowed: {func_name}')
-        else:
-            # For any other callable (method calls, chained calls, etc.), recursively validate
-            self.visit(node.func)
-            for arg in node.args:
-                self.visit(arg)
-            for kw in node.keywords:
-                self.visit(kw.value)
-
-    def visit_Subscript(self, node: ast.Subscript):
-        # Allow subscript operations for indexing/slicing
-        self.visit(node.value)
-        self.visit(node.slice)
-
-    def visit_Index(self, node: ast.Index):
-        self.visit(node.value)
-
-    def visit_Slice(self, node: ast.Slice):
-        if node.lower:
-            self.visit(node.lower)
-        if node.upper:
-            self.visit(node.upper)
-        if node.step:
-            self.visit(node.step)
+        # Block access to dangerous dunder attributes and builtins
+        if node.id.startswith('__') and node.id.endswith('__'):
+            raise SafeEvalError(f"Dunder attribute not allowed: {node.id}")
 
     def visit_Attribute(self, node: ast.Attribute):
-        # Allow attribute access on objects
+        # Block access to dangerous dunder attributes
+        if node.attr.startswith('__') and node.attr.endswith('__'):
+            raise SafeEvalError(f"Dunder attribute not allowed: {node.attr}")
         self.visit(node.value)
 
-    def visit_Assign(self, node: ast.Assign):
-        # Allow simple variable assignments (not subscript/attribute assignments)
-        for target in node.targets:
-            if not isinstance(target, ast.Name):
-                raise SafeEvalError('Only simple name assignments allowed (not subscript/attribute)')
-            # Allow any name for assignment target
-        self.visit(node.value)
-
-    def visit_AugAssign(self, node: ast.AugAssign):
-        # Allow augmented assignments like x += 1
-        if not isinstance(node.target, ast.Name):
-            raise SafeEvalError('Only simple name assignments allowed (not subscript/attribute)')
-        if not isinstance(node.op, self.ALLOWED_BINOPS):
-            raise SafeEvalError('Augmented assignment operator not allowed')
-        self.visit(node.value)
-
-    def visit_JoinedStr(self, node: ast.JoinedStr):
-        # Allow f-strings
-        for value in node.values:
-            self.visit(value)
-
-    def visit_FormattedValue(self, node: ast.FormattedValue):
-        # Allow f-string values
-        self.visit(node.value)
-        if node.format_spec:
-            self.visit(node.format_spec)
-
-    # Disallow everything else explicitly
     def generic_visit(self, node):
-        t = type(node)
-        disallowed = (
-            ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
-            ast.GeneratorExp, ast.Await, ast.Yield, ast.YieldFrom, ast.IfExp,
-            ast.AnnAssign, ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal,
-            ast.With, ast.Raise, ast.Try, ast.Assert, ast.Delete,
-            ast.Starred, ast.ExtSlice, ast.NamedExpr
-        )
-        if isinstance(node, disallowed):
-            raise SafeEvalError(f"Disallowed expression: {t.__name__}")
+        # Visit all child nodes by default
         super().generic_visit(node)
 
 
@@ -727,10 +534,10 @@ def compile_code(raw_expr: str) -> ast.AST:
 def _create_namespace() -> dict:
     """
     Create a shared namespace for executing code.
-    Contains safe builtins and special variables.
+    Contains standard builtins and special variables.
     """
     return {
-        '__builtins__': _SAFE_BUILTINS,
+        '__builtins__': __builtins__,
         '_get': _get,
         'True': True,
         'False': False,
