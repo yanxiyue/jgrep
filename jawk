@@ -623,13 +623,16 @@ def main(argv: List[str]) -> int:
                 continue
             try:
                 obj = json.loads(s)
-            except json.JSONDecodeError as e:
-                if args.strict_json:
-                    sys.stderr.write(f"jawk: JSON parse error on line {total}: {e}\n")
-                    any_error = True
-                    continue
-                else:
-                    # Skip invalid JSON lines silently by default
+            except json.JSONDecodeError as json_err:
+                try:
+                    obj = ast.literal_eval(s)
+                except (ValueError, SyntaxError):
+                    if args.strict_json:
+                        sys.stderr.write(f"jawk: JSON parse error on line {total}: {json_err}\n")
+                        any_error = True
+                    else:
+                        # Skip invalid JSON lines silently by default
+                        pass
                     continue
             try:
                 exec_code(each_tree, obj, namespace)
