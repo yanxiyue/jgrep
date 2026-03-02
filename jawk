@@ -624,21 +624,20 @@ def main(argv: List[str]) -> int:
             try:
                 obj = json.loads(s)
             except json.JSONDecodeError as json_err:
+                if args.strict_json:
+                    sys.stderr.write(f"jawk: JSON parse error on line {total}: {json_err}\n")
+                    any_error = True
+                    continue
                 try:
                     obj = ast.literal_eval(s)
                 except (ValueError, SyntaxError):
-                    if args.strict_json:
-                        sys.stderr.write(f"jawk: JSON parse error on line {total}: {json_err}\n")
-                        any_error = True
-                    else:
-                        # Skip invalid JSON lines silently by default
-                        pass
+                    # Skip invalid JSON lines silently by default
                     continue
             try:
                 exec_code(each_tree, obj, namespace)
             except Exception as e:
                 sys.stderr.write(f"jawk: execution error on line {total}: {e}\n")
-                any_error = False  # Don't set error status for execution errors
+                # Execution errors do not change process exit status.
     else:
         # No EACH block, just read through stdin to get line count
         for line in sys.stdin:
